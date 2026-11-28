@@ -203,6 +203,8 @@ class RawHistoryArchive:
                         next_start_pos,
                         batch_size,
                     )
+            except RawHistoryArchiveError:
+                raise
             except Exception as exc:
                 raise RawHistoryArchiveError(
                     f"MT5 raw history request failed at position "
