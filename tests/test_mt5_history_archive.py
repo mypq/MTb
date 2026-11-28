@@ -528,3 +528,49 @@ def test_archive_stops_if_mt5_identity_changes_between_batches(tmp_path):
     assert state == [(123456, 2, 0)]
     assert integrity == "ok"
     assert mt5.calls == [("GOLD", 5, 1, 2)]
+
+
+def test_invalid_or_unordered_mt5_candles_are_rejected_without_writes(tmp_path):
+    import pytest
+
+    invalid_timestamp = rate(300)
+    invalid_timestamp["time"] = 0
+
+    invalid_ohlc = rate(400)
+    invalid_ohlc["high"] = 1990.0
+
+    negative_volume = rate(400)
+    negative_volume["tick_volume"] = -1
+
+    cases = [
+        ([rate(300), invalid_timestamp], "raw candle validation failed"),
+        ([rate(300), invalid_ohlc], "raw candle validation failed"),
+        ([rate(300), negative_volume], "raw candle validation failed"),
+        ([rate(400), rate(300)], "duplicated or unordered"),
+        ([rate(300), rate(300)], "duplicated or unordered"),
+    ]
+
+    for index, (rates, message) in enumerate(cases):
+        archive = RawHistoryArchive(tmp_path / f"invalid-{index}.sqlite3")
+        mt5 = FakeMT5([rates])
+
+        with pytest.raises(RawHistoryArchiveError, match=message):
+            archive.download(
+                FakeAdapter(mt5),
+                start_raw_epoch=50,
+                batch_size=2,
+                overlap=0,
+            )
+
+        with archive._connect_db() as db:
+            saved_count = db.execute(
+                "SELECT COUNT(*) FROM raw_candles"
+            ).fetchone()[0]
+            state = db.execute(
+                "SELECT next_start_pos, completed FROM archive_state"
+            ).fetchone()
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+        assert saved_count == 0
+        assert state == (1, 0)
+        assert integrity == "ok"
