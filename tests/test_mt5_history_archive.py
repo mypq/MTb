@@ -431,3 +431,50 @@ raise SystemExit("The simulated process crash did not occur.")
     assert final_state == (3, 1)
     assert final_integrity == "ok"
     assert resumed_mt5.calls == [("GOLD", 5, 1, 2)]
+
+
+def test_archive_resumes_after_temporary_empty_response_between_batches(tmp_path):
+    first_mt5 = FakeMT5([
+        [rate(300), rate(400)],
+        [],
+    ])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    interrupted = archive.download(
+        FakeAdapter(first_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+    )
+
+    assert interrupted["completed"] is False
+    assert interrupted["total"] == 2
+    assert interrupted["next_start_pos"] == 2
+    assert first_mt5.calls == [
+        ("GOLD", 5, 1, 2),
+        ("GOLD", 5, 2, 2),
+    ]
+
+    resumed_mt5 = FakeMT5([[rate(100), rate(300)]])
+    resumed = archive.download(
+        FakeAdapter(resumed_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+    )
+
+    with archive._connect_db() as db:
+        saved_times = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert resumed["completed"] is True
+    assert resumed["total"] == 3
+    assert saved_times == [(100,), (300,), (400,)]
+    assert state == (3, 1)
+    assert integrity == "ok"
+    assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
