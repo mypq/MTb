@@ -576,3 +576,73 @@ def test_invalid_or_unordered_mt5_candles_are_rejected_without_writes(tmp_path):
         assert saved_count == 0
         assert state == (1, 0)
         assert integrity == "ok"
+
+
+
+def test_archive_resumes_after_connection_exception_between_batches(tmp_path):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    class DisconnectingMT5(FakeMT5):
+        def copy_rates_from_pos(self, symbol, timeframe, start_pos, count):
+            if len(self.calls) == 1:
+                self.calls.append((symbol, timeframe, start_pos, count))
+                raise ConnectionError("simulated MT5 disconnect")
+            return super().copy_rates_from_pos(
+                symbol, timeframe, start_pos, count
+            )
+
+    mt5 = DisconnectingMT5([[rate(300), rate(400)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    with pytest.raises(
+        RawHistoryArchiveError, match="raw history request failed"
+    ):
+        archive.download(
+            FakeAdapter(mt5),
+            start_raw_epoch=50,
+            batch_size=2,
+            overlap=1,
+        )
+
+    with archive._connect_db() as db:
+        saved_times = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert saved_times == [(300,), (400,)]
+    assert state == (2, 0)
+    assert integrity == "ok"
+    assert mt5.calls == [
+        ("GOLD", 5, 1, 2),
+        ("GOLD", 5, 2, 2),
+    ]
+
+    resumed_mt5 = FakeMT5([[rate(50), rate(300)]])
+    resumed = archive.download(
+        FakeAdapter(resumed_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+    )
+
+    with archive._connect_db() as db:
+        final_times = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        final_state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        final_integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert resumed["completed"] is True
+    assert resumed["total"] == 3
+    assert final_times == [(50,), (300,), (400,)]
+    assert final_state == (3, 1)
+    assert final_integrity == "ok"
+    assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
