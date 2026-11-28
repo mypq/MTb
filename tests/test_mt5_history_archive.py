@@ -533,6 +533,8 @@ def test_archive_stops_if_mt5_identity_changes_between_batches(tmp_path):
 def test_invalid_or_unordered_mt5_candles_are_rejected_without_writes(tmp_path):
     import pytest
 
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
     invalid_timestamp = rate(300)
     invalid_timestamp["time"] = 0
 
