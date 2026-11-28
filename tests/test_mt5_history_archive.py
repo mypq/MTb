@@ -455,7 +455,7 @@ def test_archive_resumes_after_temporary_empty_response_between_batches(tmp_path
         ("GOLD", 5, 2, 2),
     ]
 
-    resumed_mt5 = FakeMT5([[rate(100), rate(300)]])
+    resumed_mt5 = FakeMT5([[rate(50), rate(300)]])
     resumed = archive.download(
         FakeAdapter(resumed_mt5),
         start_raw_epoch=50,
@@ -474,7 +474,7 @@ def test_archive_resumes_after_temporary_empty_response_between_batches(tmp_path
 
     assert resumed["completed"] is True
     assert resumed["total"] == 3
-    assert saved_times == [(100,), (300,), (400,)]
+    assert saved_times == [(50,), (300,), (400,)]
     assert state == (3, 1)
     assert integrity == "ok"
     assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
