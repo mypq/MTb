@@ -843,3 +843,216 @@ def test_invalid_archive_arguments_are_rejected_before_mt5_or_database_writes(
         assert state_count == 0
         assert candle_count == 0
         assert integrity == "ok"
+
+
+
+def test_archive_rejects_different_start_epoch_without_mutating_existing_state(
+    tmp_path,
+):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    archive = RawHistoryArchive(tmp_path / "different-start.sqlite3")
+    first_mt5 = FakeMT5([[rate(300), rate(400)]])
+    first = archive.download(
+        FakeAdapter(first_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+        max_batches=1,
+    )
+    assert first["completed"] is False
+
+    changed_mt5 = FakeMT5([[rate(50), rate(300)]])
+    with pytest.raises(
+        RawHistoryArchiveError, match="different start epoch"
+    ):
+        archive.download(
+            FakeAdapter(changed_mt5),
+            start_raw_epoch=100,
+            batch_size=2,
+            overlap=1,
+        )
+
+    with archive._connect_db() as db:
+        state = db.execute(
+            "SELECT start_raw_epoch, next_start_pos, completed "
+            "FROM archive_state"
+        ).fetchone()
+        saved_times = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert state == (50, 2, 0)
+    assert saved_times == [(300,), (400,)]
+    assert changed_mt5.calls == []
+    assert integrity == "ok"
+
+
+def test_short_mt5_batch_is_committed_before_incomplete_history_error_and_resumes(
+    tmp_path,
+):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    archive = RawHistoryArchive(tmp_path / "short-batch.sqlite3")
+    short_mt5 = FakeMT5([[rate(300)]])
+
+    with pytest.raises(
+        RawHistoryArchiveError, match="history ended before"
+    ):
+        archive.download(
+            FakeAdapter(short_mt5),
+            start_raw_epoch=50,
+            batch_size=2,
+            overlap=1,
+        )
+
+    with archive._connect_db() as db:
+        saved_times = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert saved_times == [(300,)]
+    assert state == (2, 0)
+    assert integrity == "ok"
+
+    resumed_mt5 = FakeMT5([[rate(50), rate(300)]])
+    resumed = archive.download(
+        FakeAdapter(resumed_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+    )
+
+    with archive._connect_db() as db:
+        final_times = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        final_state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+
+    assert resumed["completed"] is True
+    assert resumed["total"] == 2
+    assert final_times == [(50,), (300,)]
+    assert final_state == (3, 1)
+    assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
+
+
+def test_missing_mt5_account_or_terminal_identity_fails_before_archive_creation(
+    tmp_path,
+):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    for index, missing in enumerate(("account", "terminal")):
+        mt5 = FakeMT5([])
+        if missing == "account":
+            mt5.account_info = lambda: None
+        else:
+            mt5.terminal_info = lambda: None
+
+        archive = RawHistoryArchive(tmp_path / f"missing-{missing}.sqlite3")
+        with pytest.raises(
+            RawHistoryArchiveError, match="identity is unavailable"
+        ):
+            archive.download(
+                FakeAdapter(mt5),
+                start_raw_epoch=50,
+                batch_size=2,
+                overlap=0,
+            )
+
+        with archive._connect_db() as db:
+            state_count = db.execute(
+                "SELECT COUNT(*) FROM archive_state"
+            ).fetchone()[0]
+            candle_count = db.execute(
+                "SELECT COUNT(*) FROM raw_candles"
+            ).fetchone()[0]
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+        assert state_count == 0
+        assert candle_count == 0
+        assert mt5.calls == []
+        assert integrity == "ok"
+
+
+def test_invalid_mt5_identity_values_are_rejected_without_archive_state(
+    tmp_path,
+):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    cases = [
+        (0, "Test-Broker", 6316),
+        (123456, "   ", 6316),
+        (123456, "Test-Broker", 0),
+    ]
+
+    for index, (login, server, build) in enumerate(cases):
+        mt5 = FakeMT5([])
+        mt5.account_info = lambda login=login, server=server: SimpleNamespace(
+            login=login, server=server
+        )
+        mt5.terminal_info = lambda build=build: SimpleNamespace(build=build)
+        archive = RawHistoryArchive(tmp_path / f"invalid-identity-{index}.sqlite3")
+
+        with pytest.raises(
+            RawHistoryArchiveError, match="identity is invalid"
+        ):
+            archive.download(
+                FakeAdapter(mt5),
+                start_raw_epoch=50,
+                batch_size=2,
+                overlap=0,
+            )
+
+        with archive._connect_db() as db:
+            state_count = db.execute(
+                "SELECT COUNT(*) FROM archive_state"
+            ).fetchone()[0]
+            candle_count = db.execute(
+                "SELECT COUNT(*) FROM raw_candles"
+            ).fetchone()[0]
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+        assert state_count == 0
+        assert candle_count == 0
+        assert mt5.calls == []
+        assert integrity == "ok"
+
+
+def test_symbol_and_timeframe_are_normalized_before_mt5_request(tmp_path):
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    archive = RawHistoryArchive(tmp_path / "normalization.sqlite3")
+
+    result = archive.download(
+        FakeAdapter(mt5),
+        symbol=" GOLD ",
+        timeframe="m5",
+        start_raw_epoch=150,
+        batch_size=2,
+        overlap=0,
+    )
+
+    assert result["completed"] is True
+    assert result["total"] == 1
+    assert mt5.calls == [("GOLD", 5, 1, 2)]
+
+    with archive._connect_db() as db:
+        identity = db.execute(
+            "SELECT symbol, timeframe FROM archive_state"
+        ).fetchone()
+
+    assert identity == ("GOLD", "M5")
