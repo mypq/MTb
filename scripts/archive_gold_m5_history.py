@@ -15,7 +15,7 @@ def main() -> int:
     parser.add_argument("--symbol", default="GOLD")
     parser.add_argument("--timeframe", default="M5")
     parser.add_argument("--database", default="data/gold_history_raw.sqlite3")
-    parser.add_argument("--start-raw-epoch", type=int, default=1_577_836_800)
+    parser.add_argument("--start-raw-epoch", type=int, default=1_577_844_000)
     parser.add_argument("--batch-size", type=int, default=50_000)
     parser.add_argument("--overlap", type=int, default=500)
     parser.add_argument("--max-batches", type=int)
