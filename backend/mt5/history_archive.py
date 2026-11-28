@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
+from math import isfinite
 from operator import index
 from pathlib import Path
 from typing import Any
@@ -66,13 +67,15 @@ class RawHistoryArchive:
                     terminal_build INTEGER NOT NULL,
                     symbol TEXT NOT NULL,
                     timeframe TEXT NOT NULL,
+                    start_raw_epoch INTEGER NOT NULL,
                     next_start_pos INTEGER NOT NULL,
                     completed INTEGER NOT NULL DEFAULT 0,
                     oldest_raw_epoch INTEGER,
                     newest_raw_epoch INTEGER,
                     updated_at_utc TEXT NOT NULL,
                     PRIMARY KEY (
-                        account_login, broker_server, symbol, timeframe
+                        account_login, broker_server, terminal_build,
+                        symbol, timeframe
                     )
                 );
                 """
@@ -134,12 +137,12 @@ class RawHistoryArchive:
             with self._connect_db() as db:
                 state = db.execute(
                     """
-                    SELECT next_start_pos, completed
+                    SELECT next_start_pos, completed, start_raw_epoch
                     FROM archive_state
                     WHERE account_login=? AND broker_server=?
-                      AND symbol=? AND timeframe=?
+                      AND terminal_build=? AND symbol=? AND timeframe=?
                     """,
-                    (login, server, normalized_symbol, normalized_timeframe),
+                    (login, server, build, normalized_symbol, normalized_timeframe),
                 ).fetchone()
                 if state is None:
                     next_start_pos = 1
@@ -147,24 +150,30 @@ class RawHistoryArchive:
                         """
                         INSERT INTO archive_state (
                             account_login, broker_server, terminal_build,
-                            symbol, timeframe, next_start_pos, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            symbol, timeframe, start_raw_epoch,
+                            next_start_pos, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             login, server, build, normalized_symbol,
-                            normalized_timeframe, next_start_pos, fetched_at,
+                            normalized_timeframe, start_raw_epoch,
+                            next_start_pos, fetched_at,
                         ),
                     )
                 else:
-                    next_start_pos, completed = state
+                    next_start_pos, completed, saved_start_epoch = state
+                    if saved_start_epoch != start_raw_epoch:
+                        raise RawHistoryArchiveError(
+                            "The archive already exists with a different start epoch."
+                        )
                     if completed:
                         count = db.execute(
                             """
                             SELECT COUNT(*) FROM raw_candles
                             WHERE account_login=? AND broker_server=?
-                              AND symbol=? AND timeframe=?
+                              AND terminal_build=? AND symbol=? AND timeframe=?
                             """,
-                            (login, server, normalized_symbol, normalized_timeframe),
+                            (login, server, build, normalized_symbol, normalized_timeframe),
                         ).fetchone()[0]
                         return {
                             "inserted": 0, "batches": 0, "total": count,
@@ -207,7 +216,7 @@ class RawHistoryArchive:
                             float(rate["open"]), float(rate["high"]),
                             float(rate["low"]), float(rate["close"]),
                         )
-                        if not all(map(lambda value: value > 0, values)):
+                        if not all(isfinite(value) and value > 0 for value in values):
                             raise ValueError("non-positive OHLC value")
                         if not (
                             values[1] >= max(values[0], values[2], values[3])
@@ -264,12 +273,12 @@ class RawHistoryArchive:
                             oldest_raw_epoch=?, newest_raw_epoch=?,
                             updated_at_utc=?
                         WHERE account_login=? AND broker_server=?
-                          AND symbol=? AND timeframe=?
+                          AND terminal_build=? AND symbol=? AND timeframe=?
                         """,
                         (
                             next_pos, int(reached_start), oldest, newest,
                             datetime.now(timezone.utc).isoformat(),
-                            login, server, normalized_symbol, normalized_timeframe,
+                            login, server, build, normalized_symbol, normalized_timeframe,
                         ),
                     )
                 next_start_pos = next_pos
@@ -282,17 +291,17 @@ class RawHistoryArchive:
                     SELECT COUNT(*), MIN(raw_time_epoch), MAX(raw_time_epoch)
                     FROM raw_candles
                     WHERE account_login=? AND broker_server=?
-                      AND symbol=? AND timeframe=?
+                      AND terminal_build=? AND symbol=? AND timeframe=?
                     """,
-                    (login, server, normalized_symbol, normalized_timeframe),
+                    (login, server, build, normalized_symbol, normalized_timeframe),
                 ).fetchone()
                 completed = db.execute(
                     """
                     SELECT completed FROM archive_state
                     WHERE account_login=? AND broker_server=?
-                      AND symbol=? AND timeframe=?
+                      AND terminal_build=? AND symbol=? AND timeframe=?
                     """,
-                    (login, server, normalized_symbol, normalized_timeframe),
+                    (login, server, build, normalized_symbol, normalized_timeframe),
                 ).fetchone()[0]
             return {
                 "inserted": inserted_total,
