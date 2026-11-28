@@ -179,3 +179,59 @@ def test_empty_mt5_history_response_leaves_archive_incomplete(tmp_path):
     assert result["total"] == 0
     assert result["next_start_pos"] == 1
     assert mt5.calls == [("GOLD", 5, 1, 2)]
+
+
+
+def test_changed_mt5_identity_starts_isolated_archive_instead_of_resuming(tmp_path):
+    first_mt5 = FakeMT5([[rate(300), rate(400)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    first = archive.download(
+        FakeAdapter(first_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+        max_batches=1,
+    )
+    assert first["completed"] is False
+    assert first["next_start_pos"] == 2
+
+    changed_mt5 = FakeMT5([[rate(100), rate(200)]])
+    changed_mt5.account_info = lambda: SimpleNamespace(
+        login=654321, server="Test-Broker"
+    )
+
+    changed = archive.download(
+        FakeAdapter(changed_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=0,
+    )
+
+    assert changed["completed"] is True
+    assert changed["total"] == 2
+    assert changed_mt5.calls == [("GOLD", 5, 1, 2)]
+
+    with archive._connect_db() as db:
+        states = db.execute(
+            """
+            SELECT account_login, broker_server, symbol, timeframe,
+                   next_start_pos, completed
+            FROM archive_state
+            ORDER BY account_login
+            """
+        ).fetchall()
+        counts = db.execute(
+            """
+            SELECT account_login, COUNT(*)
+            FROM raw_candles
+            GROUP BY account_login
+            ORDER BY account_login
+            """
+        ).fetchall()
+
+    assert states == [
+        (123456, "Test-Broker", "GOLD", "M5", 2, 0),
+        (654321, "Test-Broker", "GOLD", "M5", 1, 1),
+    ]
+    assert counts == [(123456, 2), (654321, 2)]
