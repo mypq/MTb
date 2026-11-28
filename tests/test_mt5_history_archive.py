@@ -661,7 +661,7 @@ def test_archive_resumes_when_adapter_disconnects_before_next_batch(tmp_path):
 
         def _require_connection(self):
             self.connection_checks += 1
-            if self.connection_checks == 2:
+            if self.connection_checks == 3:
                 raise ConnectionError("simulated adapter disconnect")
             return self.mt5
 
