@@ -8,9 +8,9 @@ MASTER TECHNICAL SPECIFICATION — VERSION 3.0
 ---
 
 سجل تقدم التنفيذ — من بداية الوثيقة حتى نقطة العمل الحالية
-آخر مراجعة شاملة للسجل: 2026-11-27.
+آخر مراجعة شاملة للسجل: 2026-11-28.
 المرحلة الأولى Foundation Audit منجزة بحسب سجل العمل السابق. المرحلة الحالية هي المرحلة الثانية: Data Foundation + Evaluation Foundation. المرحلة الثالثة Core Intelligence لم تبدأ.
-آخر نقطة عمل تنفيذية: استكمال أدلة الساعة التاريخية للوسيط وتهيئة تحويل الشموع إلى UTC بأمان، ثم إغلاق متطلبات Data Collection/Validation/Normalization وData Depth وEvaluation Foundation المتبقية.
+آخر نقطة عمل تنفيذية: اكتمل أرشيف شموع GOLD M5 الخام للفترة المتاحة من 2020 إلى 2026 وتحويل 489,644 شمعة إلى UTC مع مطابقة كاملة للمصدر. المرحلة الثانية ما زالت قيد الإنجاز؛ المتبقي Data Depth Audit ومخرجات Evaluation Foundation وإثباتات الاستئناف/الأرشفة التاريخية الأخرى.
 
 مفتاح الحالات:
 - موثق بالمواصفة: المتطلب مكتوب ولا يعني اكتمال التنفيذ.
@@ -131,7 +131,49 @@ MASTER TECHNICAL SPECIFICATION — VERSION 3.0
 - Evaluation Foundation: أساس برمجي واسع واختبارات CI كبيرة (1261 passed + 1 skipped بتاريخ 22 نوفمبر)، لكن مخرجات Cost Model/Baseline/Ablation/Paired Comparison/Experiment Registry لا تُعلن مكتملة نهائياً دون تدقيق كل مخرج وربطه بدليل.
 - Data Depth Audit: لم يُغلق بتقرير نهائي.
 - Historical Tick archive وقياس Spread التاريخي: غير مثبتين كمخرجات مكتملة.
-- Historical candle Backfill/resume/gap-free/dedup live: غير مثبت.
+- Historical candle Backfill/resume/gثامناً: 2026-11-28 — أرشفة شموع GOLD M5 والتحويل التاريخي إلى UTC والتدقيق النهائي
+
+أ. الأرشيف الخام:
+1. أُنشئت قاعدة البيانات data/gold_history_raw.sqlite3 وبها جدول raw_candles، مع الاحتفاظ بتوقيت MT5 الخام raw_time_epoch وبيانات OHLC وtick_volume وspread وreal_volume وهوية الحساب والوسيط والرمز والإطار.
+2. عدد السجلات: 489,644 شمعة. هوية مجموعة البيانات: account_login=337260380، broker_server=XMGlobal-MT5 9، terminal_build=6316، symbol=GOLD، timeframe=M5.
+3. نطاق raw_time_epoch: 1577955900 إلى 1795815000.
+4. فحص جودة الأسعار والأحجام السابق: invalid OHLC=0، nonpositive prices=0، negative volume/spread=0، zero tick_volume=0.
+5. فحص SQLite integrity_check أعاد ok. قاعدة RAW مرجع أصلي محفوظ ولا تُعدّل أثناء التحليل أو التحويل.
+
+ب. قاعدة UTC والتحويل:
+1. أُنشئت data/gold_history_utc.sqlite3 بجدول utc_candles وسجل conversion_state.
+2. حُولت جميع السجلات الـ489,644 وفق الإصدار xm-eu-dst-utc2-utc3-v1: إزاحة 7200 ثانية خارج فترة التوقيت الصيفي المعتمدة، و10800 ثانية ضمنها؛ مع الاحتفاظ raw_time_epoch وbroker_utc_offset_seconds وconversion_rule_version لكل شمعة.
+3. توزيع الإزاحات: 7200 ثانية = 198,307 شمعة؛ 10800 ثانية = 291,337 شمعة؛ المجموع 489,644.
+4. حالة التحويل: completed=1، processed_count=489644، last_raw_time_epoch=1795815000، وهو يطابق آخر توقيت خام.
+5. UTC bounds: oldest_utc_epoch=1577948700 وnewest_utc_epoch=1795807800. عدد raw_time_epoch المميز وعدد utc_time_epoch المميز كلاهما 489,644.
+6. قاعدة UTC اجتازت PRAGMA integrity_check بنتيجة ok.
+
+ج. نتائج المطابقة والتوقيت:
+1. تمت مقارنة كل سجل خام بنظيره في UTC باستخدام raw_time_epoch: MATCHED=489644، MISSING=0، DATA_MISMATCH=0، UTC_FORMULA_MISMATCH=0، INVALID_OFFSET=0.
+2. فحص قاعدة DST على جميع الشموع: OFFSET COUNTS={7200:198307,10800:291337}، DST RULE MISMATCHES=0.
+3. المقارنة شملت هوية مجموعة البيانات وحقول OHLC وtick_volume وspread وreal_volume، وأثبتت عدم تغيير قيم المصدر أثناء التحويل.
+4. ترتيب UTC: 489,643 فترة بين الشموع؛ NONPOSITIVE=0، UNDER_5M=0، EXACT_5M=487857، OVER_5M=1786؛ أصغر فجوة=300 ثانية وأكبر فجوة=281400 ثانية.
+5. لا تُفسر الفجوات الزمنية تلقائياً على أنها بيانات مفقودة أو جلسات رسمية؛ أنماط الإغلاق الأسبوعي والعطل ملاحظات متكررة، لكن لا يوجد في هذا التدقيق إثبات مستقل لتقويم ساعات الوسيط التاريخي.
+
+د. ملاحظات جودة بقيت مفتوحة:
+1. قاعدة RAW تحتوي raw_candles وarchive_state فقط؛ لا يوجد أرشيف Tick تاريخي خام ضمن هذه القاعدة، ولذلك لا يمكن إعادة بناء حركة السعر داخل شمعة M5 أو أثناء فجوة العشر دقائق.
+2. حالة 2020-03-24 بين 11:00 و11:10 UTC بقيت ملاحظة تحتاج تحققاً مستقلاً: الشمعة السابقة tick_volume=1 وإغلاقها 1603.53، واللاحقة tick_volume=20 وافتتاحها 1584.58، بفارق افتتاح يقارب 1.1818%. لا يوجد دليل Tick خام يثبت سببها؛ لم تُعدّل أو تُحذف أي شمعة، ولا تُصنف الحالة وحدها فساداً مؤكداً.
+3. قفزات الأسعار عبر إغلاقات طويلة لا تُعد فساد تحويل لمجرد كبر النسبة؛ يجب إبقاء فجوات التغطية وملاحظات جودة المصدر منفصلة عن سلامة معادلة UTC.
+
+هـ. قرار اعتماد البيانات:
+1. اعتُمدت data/gold_history_utc.sqlite3 مصدراً للتحليل التاريخي ضمن GOLD INTELLIGENCE ENGINE.
+2. تبقى data/gold_history_raw.sqlite3 الأرشيف الخام المرجعي دون تعديل.
+3. لا إعادة تحويل أو تعديل أو حذف للشموع إلا بموافقة صريحة.
+4. هذا الإنجاز يغلق أرشفة شموع M5 والتحويل والمطابقة الحسابية لهذه المجموعة، لكنه لا يغلق Data Depth Audit بالكامل ولا يعني اكتمال المرحلة الثانية.
+
+و. ما لم يُثبت بعد ولا يُعلن مكتملاً:
+1. اختبار استئناف Historical Backfill بعد انقطاع فعلي مع إثبات عدم الفقد والتكرار لم يُسجل هنا كاختبار مكتمل.
+2. أرشفة Tick تاريخية وقياس Spread تاريخي ما زالا غير مثبتين.
+3. تصنيف جميع فجوات التغطية وفق تقويم الوسيط التاريخي يحتاج أدلة مستقلة.
+4. مخرجات Evaluation Foundation — بما فيها Baseline Results وCost Model وAblation وPaired Comparison وExperiment Registry ومعايير القبول — لا تزال بحاجة إلى إغلاق موثق بنداً بنداً.
+5. المرحلة الثانية Data Foundation + Evaluation Foundation تبقى قيد الإنجاز، والمرحلة الثالثة Core Intelligence لم تبدأ.
+
+ap-free/dedup live: غير مثبت.
 - المرحلة الثالثة Core Intelligence: لم تبدأ.
 
 نقطة العمل التالية:
