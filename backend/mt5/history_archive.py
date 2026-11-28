@@ -181,134 +181,148 @@ class RawHistoryArchive:
                             "oldest_raw_epoch": None, "newest_raw_epoch": None,
                         }
 
-            while max_batches is None or batches < max_batches:
-                try:
+        while max_batches is None or batches < max_batches:
+            try:
+                with adapter._lock:
+                    mt5 = adapter._require_connection()
+                    current_account = mt5.account_info()
+                    current_terminal = mt5.terminal_info()
+                    if (
+                        current_account is None
+                        or current_terminal is None
+                        or index(current_account.login) != login
+                        or str(current_account.server).strip() != server
+                        or index(current_terminal.build) != build
+                    ):
+                        raise RawHistoryArchiveError(
+                            "MT5 broker identity changed during raw archive."
+                        )
                     rates = mt5.copy_rates_from_pos(
                         normalized_symbol,
                         mt5_timeframe,
                         next_start_pos,
                         batch_size,
                     )
-                except Exception as exc:
-                    raise RawHistoryArchiveError(
-                        f"MT5 raw history request failed at position "
-                        f"{next_start_pos}: {type(exc).__name__}."
-                    ) from exc
-                if rates is None:
-                    raise RawHistoryArchiveError(
-                        "MT5 returned no result for raw history request: "
-                        f"{mt5.last_error()}."
-                    )
-                if len(rates) == 0:
-                    break
+            except Exception as exc:
+                raise RawHistoryArchiveError(
+                    f"MT5 raw history request failed at position "
+                    f"{next_start_pos}: {type(exc).__name__}."
+                ) from exc
+            if rates is None:
+                raise RawHistoryArchiveError(
+                    "MT5 returned no result for raw history request: "
+                    f"{mt5.last_error()}."
+                )
+            if len(rates) == 0:
+                break
 
-                rows = []
-                raw_times = []
-                try:
-                    for rate in rates:
-                        raw_epoch = rate["time"]
-                        if isinstance(raw_epoch, bool):
-                            raise ValueError("boolean timestamp")
-                        raw_epoch = index(raw_epoch)
-                        if raw_epoch <= 0:
-                            raise ValueError("non-positive timestamp")
-                        values = (
-                            float(rate["open"]), float(rate["high"]),
-                            float(rate["low"]), float(rate["close"]),
-                        )
-                        if not all(isfinite(value) and value > 0 for value in values):
-                            raise ValueError("non-positive OHLC value")
-                        if not (
-                            values[1] >= max(values[0], values[2], values[3])
-                            and values[2] <= min(values[0], values[1], values[3])
-                        ):
-                            raise ValueError("invalid OHLC range")
-                        tick_volume = index(rate["tick_volume"])
-                        spread = index(rate["spread"])
-                        real_volume = index(rate["real_volume"])
-                        if min(tick_volume, spread, real_volume) < 0:
-                            raise ValueError("negative volume or spread")
-                        raw_times.append(raw_epoch)
-                        if raw_epoch >= start_raw_epoch:
-                            rows.append((
-                                login, server, build, normalized_symbol,
-                                normalized_timeframe, raw_epoch, *values,
-                                tick_volume, spread, real_volume, fetched_at,
-                            ))
-                except Exception as exc:
-                    raise RawHistoryArchiveError(
-                        f"MT5 raw candle validation failed: {exc}"
-                    ) from exc
+            rows = []
+            raw_times = []
+            try:
+                for rate in rates:
+                    raw_epoch = rate["time"]
+                    if isinstance(raw_epoch, bool):
+                        raise ValueError("boolean timestamp")
+                    raw_epoch = index(raw_epoch)
+                    if raw_epoch <= 0:
+                        raise ValueError("non-positive timestamp")
+                    values = (
+                        float(rate["open"]), float(rate["high"]),
+                        float(rate["low"]), float(rate["close"]),
+                    )
+                    if not all(isfinite(value) and value > 0 for value in values):
+                        raise ValueError("non-positive OHLC value")
+                    if not (
+                        values[1] >= max(values[0], values[2], values[3])
+                        and values[2] <= min(values[0], values[1], values[3])
+                    ):
+                        raise ValueError("invalid OHLC range")
+                    tick_volume = index(rate["tick_volume"])
+                    spread = index(rate["spread"])
+                    real_volume = index(rate["real_volume"])
+                    if min(tick_volume, spread, real_volume) < 0:
+                        raise ValueError("negative volume or spread")
+                    raw_times.append(raw_epoch)
+                    if raw_epoch >= start_raw_epoch:
+                        rows.append((
+                            login, server, build, normalized_symbol,
+                            normalized_timeframe, raw_epoch, *values,
+                            tick_volume, spread, real_volume, fetched_at,
+                        ))
+            except Exception as exc:
+                raise RawHistoryArchiveError(
+                    f"MT5 raw candle validation failed: {exc}"
+                ) from exc
 
-                if raw_times != sorted(raw_times) or len(raw_times) != len(set(raw_times)):
-                    raise RawHistoryArchiveError(
-                        "MT5 raw history timestamps are duplicated or unordered."
-                    )
+            if raw_times != sorted(raw_times) or len(raw_times) != len(set(raw_times)):
+                raise RawHistoryArchiveError(
+                    "MT5 raw history timestamps are duplicated or unordered."
+                )
 
-                oldest = raw_times[0]
-                newest = raw_times[-1]
-                with self._connect_db() as db:
-                    before = db.total_changes
-                    db.executemany(
-                        """
-                        INSERT OR IGNORE INTO raw_candles (
-                            account_login, broker_server, terminal_build,
-                            symbol, timeframe, raw_time_epoch, open, high,
-                            low, close, tick_volume, spread, real_volume,
-                            fetched_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        rows,
-                    )
-                    inserted_total += db.total_changes - before
-                    batches += 1
-                    reached_start = oldest <= start_raw_epoch
-                    next_pos = (
-                        next_start_pos + max(1, len(rates) - overlap)
-                    )
-                    db.execute(
-                        """
-                        UPDATE archive_state
-                        SET next_start_pos=?, completed=?,
-                            oldest_raw_epoch=?, newest_raw_epoch=?,
-                            updated_at_utc=?
-                        WHERE account_login=? AND broker_server=?
-                          AND terminal_build=? AND symbol=? AND timeframe=?
-                        """,
-                        (
-                            next_pos, int(reached_start), oldest, newest,
-                            datetime.now(timezone.utc).isoformat(),
-                            login, server, build, normalized_symbol, normalized_timeframe,
-                        ),
-                    )
-                next_start_pos = next_pos
-                if reached_start or len(rates) < batch_size:
-                    break
-
+            oldest = raw_times[0]
+            newest = raw_times[-1]
             with self._connect_db() as db:
-                total, oldest_saved, newest_saved = db.execute(
+                before = db.total_changes
+                db.executemany(
                     """
-                    SELECT COUNT(*), MIN(raw_time_epoch), MAX(raw_time_epoch)
-                    FROM raw_candles
+                    INSERT OR IGNORE INTO raw_candles (
+                        account_login, broker_server, terminal_build,
+                        symbol, timeframe, raw_time_epoch, open, high,
+                        low, close, tick_volume, spread, real_volume,
+                        fetched_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                inserted_total += db.total_changes - before
+                batches += 1
+                reached_start = oldest <= start_raw_epoch
+                next_pos = (
+                    next_start_pos + max(1, len(rates) - overlap)
+                )
+                db.execute(
+                    """
+                    UPDATE archive_state
+                    SET next_start_pos=?, completed=?,
+                        oldest_raw_epoch=?, newest_raw_epoch=?,
+                        updated_at_utc=?
                     WHERE account_login=? AND broker_server=?
                       AND terminal_build=? AND symbol=? AND timeframe=?
                     """,
-                    (login, server, build, normalized_symbol, normalized_timeframe),
-                ).fetchone()
-                completed = db.execute(
-                    """
-                    SELECT completed FROM archive_state
-                    WHERE account_login=? AND broker_server=?
-                      AND terminal_build=? AND symbol=? AND timeframe=?
-                    """,
-                    (login, server, build, normalized_symbol, normalized_timeframe),
-                ).fetchone()[0]
-            return {
-                "inserted": inserted_total,
-                "batches": batches,
-                "total": total,
-                "completed": bool(completed),
-                "next_start_pos": next_start_pos,
-                "oldest_raw_epoch": oldest_saved,
-                "newest_raw_epoch": newest_saved,
-            }
+                    (
+                        next_pos, int(reached_start), oldest, newest,
+                        datetime.now(timezone.utc).isoformat(),
+                        login, server, build, normalized_symbol, normalized_timeframe,
+                    ),
+                )
+            next_start_pos = next_pos
+            if reached_start or len(rates) < batch_size:
+                break
+
+        with self._connect_db() as db:
+            total, oldest_saved, newest_saved = db.execute(
+                """
+                SELECT COUNT(*), MIN(raw_time_epoch), MAX(raw_time_epoch)
+                FROM raw_candles
+                WHERE account_login=? AND broker_server=?
+                  AND terminal_build=? AND symbol=? AND timeframe=?
+                """,
+                (login, server, build, normalized_symbol, normalized_timeframe),
+            ).fetchone()
+            completed = db.execute(
+                """
+                SELECT completed FROM archive_state
+                WHERE account_login=? AND broker_server=?
+                  AND terminal_build=? AND symbol=? AND timeframe=?
+                """,
+                (login, server, build, normalized_symbol, normalized_timeframe),
+            ).fetchone()[0]
+        return {
+            "inserted": inserted_total,
+            "batches": batches,
+            "total": total,
+            "completed": bool(completed),
+            "next_start_pos": next_start_pos,
+            "oldest_raw_epoch": oldest_saved,
+            "newest_raw_epoch": newest_saved,
+        }
