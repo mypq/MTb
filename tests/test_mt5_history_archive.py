@@ -103,3 +103,21 @@ def test_completed_archive_is_idempotent(tmp_path):
     assert result["inserted"] == 0
     assert result["total"] == 1
     assert len(mt5.calls) == 1
+
+
+
+def test_archive_fails_clearly_if_mt5_history_ends_before_boundary(tmp_path):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    mt5 = FakeMT5([[rate(300)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    with pytest.raises(RawHistoryArchiveError, match="history ended before"):
+        archive.download(
+            FakeAdapter(mt5),
+            start_raw_epoch=50,
+            batch_size=2,
+            overlap=0,
+        )
