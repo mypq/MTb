@@ -296,8 +296,14 @@ class RawHistoryArchive:
                     ),
                 )
             next_start_pos = next_pos
-            if reached_start or len(rates) < batch_size:
+            if reached_start:
                 break
+            if len(rates) < batch_size:
+                raise RawHistoryArchiveError(
+                    "MT5 history ended before the requested start epoch; "
+                    "increase the terminal's Max. bars in chart setting, "
+                    "then resume the archive."
+                )
 
         with self._connect_db() as db:
             total, oldest_saved, newest_saved = db.execute(
