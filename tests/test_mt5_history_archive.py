@@ -716,3 +716,83 @@ def test_archive_resumes_when_adapter_disconnects_before_next_batch(tmp_path):
     assert final_state == (3, 1)
     assert final_integrity == "ok"
     assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
+
+
+
+def test_archive_stops_if_broker_server_or_terminal_build_changes_between_batches(
+    tmp_path,
+):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    @pytest.mark.parametrize(
+        ("changed_field", "expected_server", "expected_build"),
+        [
+            ("server", "Different-Broker", 6316),
+            ("build", "Test-Broker", 7000),
+        ],
+    )
+    def run_case(changed_field, expected_server, expected_build, case_path):
+        class IdentityChangingMT5(FakeMT5):
+            def __init__(self):
+                super().__init__([[rate(300), rate(400)]])
+                self.server = "Test-Broker"
+                self.build = 6316
+
+            def account_info(self):
+                return SimpleNamespace(login=123456, server=self.server)
+
+            def terminal_info(self):
+                return SimpleNamespace(build=self.build)
+
+            def copy_rates_from_pos(self, symbol, timeframe, start_pos, count):
+                result = super().copy_rates_from_pos(
+                    symbol, timeframe, start_pos, count
+                )
+                if changed_field == "server":
+                    self.server = expected_server
+                else:
+                    self.build = expected_build
+                return result
+
+        mt5 = IdentityChangingMT5()
+        archive = RawHistoryArchive(case_path)
+
+        with pytest.raises(
+            RawHistoryArchiveError, match="broker identity changed"
+        ):
+            archive.download(
+                FakeAdapter(mt5),
+                start_raw_epoch=50,
+                batch_size=2,
+                overlap=1,
+            )
+
+        with archive._connect_db() as db:
+            saved = db.execute(
+                "SELECT account_login, broker_server, terminal_build, raw_time_epoch "
+                "FROM raw_candles ORDER BY raw_time_epoch"
+            ).fetchall()
+            state = db.execute(
+                "SELECT account_login, broker_server, terminal_build, "
+                "next_start_pos, completed FROM archive_state"
+            ).fetchall()
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+        assert saved == [
+            (123456, "Test-Broker", 6316, 300),
+            (123456, "Test-Broker", 6316, 400),
+        ]
+        assert state == [(123456, "Test-Broker", 6316, 2, 0)]
+        assert integrity == "ok"
+        assert mt5.calls == [("GOLD", 5, 1, 2)]
+
+    run_case(
+        "server", "Different-Broker", 6316,
+        tmp_path / "server-change.sqlite3",
+    )
+    run_case(
+        "build", "Test-Broker", 7000,
+        tmp_path / "build-change.sqlite3",
+    )
