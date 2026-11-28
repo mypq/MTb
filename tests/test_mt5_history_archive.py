@@ -821,14 +821,15 @@ def test_invalid_archive_arguments_are_rejected_before_mt5_or_database_writes(
         mt5 = FakeMT5([])
         archive = RawHistoryArchive(tmp_path / f"invalid-args-{index}.sqlite3")
 
+        download_arguments = {
+            "start_raw_epoch": 50,
+            "batch_size": 2,
+            "overlap": 0,
+        }
+        download_arguments.update(arguments)
+
         with pytest.raises(ValueError, match=message):
-            archive.download(
-                FakeAdapter(mt5),
-                start_raw_epoch=50,
-                batch_size=2,
-                overlap=0,
-                **arguments,
-            )
+            archive.download(FakeAdapter(mt5), **download_arguments)
 
         with archive._connect_db() as db:
             state_count = db.execute(
