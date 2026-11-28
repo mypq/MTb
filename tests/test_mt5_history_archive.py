@@ -121,3 +121,61 @@ def test_archive_fails_clearly_if_mt5_history_ends_before_boundary(tmp_path):
             batch_size=2,
             overlap=0,
         )
+
+
+
+def test_archive_resumes_from_last_committed_position_after_mt5_failure(tmp_path):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    first_mt5 = FakeMT5([[rate(300), rate(400)], None])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    with pytest.raises(RawHistoryArchiveError, match="MT5 returned no result"):
+        archive.download(
+            FakeAdapter(first_mt5),
+            start_raw_epoch=50,
+            batch_size=2,
+            overlap=1,
+        )
+
+    with archive._connect_db() as db:
+        state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        saved_count = db.execute(
+            "SELECT COUNT(*) FROM raw_candles"
+        ).fetchone()[0]
+
+    assert state == (2, 0)
+    assert saved_count == 2
+
+    resumed_mt5 = FakeMT5([[rate(50), rate(300)]])
+    result = archive.download(
+        FakeAdapter(resumed_mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=1,
+    )
+
+    assert result["completed"] is True
+    assert result["total"] == 3
+    assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
+
+
+def test_empty_mt5_history_response_leaves_archive_incomplete(tmp_path):
+    mt5 = FakeMT5([[]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    result = archive.download(
+        FakeAdapter(mt5),
+        start_raw_epoch=50,
+        batch_size=2,
+        overlap=0,
+    )
+
+    assert result["completed"] is False
+    assert result["total"] == 0
+    assert result["next_start_pos"] == 1
+    assert mt5.calls == [("GOLD", 5, 1, 2)]
