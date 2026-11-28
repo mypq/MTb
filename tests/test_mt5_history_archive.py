@@ -196,7 +196,7 @@ def test_changed_mt5_identity_starts_isolated_archive_instead_of_resuming(tmp_pa
     assert first["completed"] is False
     assert first["next_start_pos"] == 2
 
-    changed_mt5 = FakeMT5([[rate(100), rate(200)]])
+    changed_mt5 = FakeMT5([[rate(50), rate(200)]])
     changed_mt5.account_info = lambda: SimpleNamespace(
         login=654321, server="Test-Broker"
     )
