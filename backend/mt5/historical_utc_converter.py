@@ -265,6 +265,23 @@ class HistoricalUtcConverter:
                     ),
                 ).fetchall()
 
+                if rows:
+                    has_remaining_rows = source.execute(
+                        """
+                        SELECT 1 FROM raw_candles
+                        WHERE account_login=? AND broker_server=?
+                          AND terminal_build=? AND symbol=? AND timeframe=?
+                          AND raw_time_epoch>?
+                        LIMIT 1
+                        """,
+                        (
+                            login, server, build, symbol, timeframe,
+                            rows[-1][0],
+                        ),
+                    ).fetchone() is not None
+                else:
+                    has_remaining_rows = False
+
             if not rows:
                 with self._connect_output() as target:
                     target.execute(
@@ -314,18 +331,21 @@ class HistoricalUtcConverter:
                     """
                     UPDATE conversion_state
                     SET last_raw_time_epoch=?, processed_count=?,
-                        updated_at_utc=?
+                        completed=?, updated_at_utc=?
                     WHERE account_login=? AND broker_server=?
                       AND terminal_build=? AND symbol=? AND timeframe=?
                     """,
                     (
-                        next_last_raw, processed_count,
+                        next_last_raw, processed_count, int(not has_remaining_rows),
                         datetime.now(timezone.utc).isoformat(),
                         login, server, build, symbol, timeframe,
                     ),
                 )
             last_raw_epoch = next_last_raw
             batches += 1
+            if not has_remaining_rows:
+                completed = True
+                break
 
         with self._connect_output() as target:
             result = self._result(
