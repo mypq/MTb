@@ -12,7 +12,7 @@ from typing import Any
 from backend.mt5.timeframes import normalize_timeframe, resolve_mt5_timeframe
 
 
-DEFAULT_START_RAW_EPOCH = 1_577_836_800  # 2020-01-01 00:00 broker-clock epoch
+DEFAULT_START_RAW_EPOCH = 1_577_844_000  # 2020-01-01 00:00 UTC + winter UTC+2
 DEFAULT_BATCH_SIZE = 50_000
 DEFAULT_OVERLAP = 500
 
