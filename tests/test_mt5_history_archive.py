@@ -164,6 +164,76 @@ def test_archive_resumes_from_last_committed_position_after_mt5_failure(tmp_path
     assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
 
 
+
+def test_partial_batch_write_rolls_back_candles_and_archive_checkpoint(tmp_path):
+    import sqlite3
+
+    mt5 = FakeMT5([[rate(300), rate(400)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    # Force failure after candle inserts but before the checkpoint update.
+    # The SQLite transaction must roll back both sides together.
+    with archive._connect_db() as db:
+        db.execute(
+            """
+            CREATE TRIGGER fail_archive_checkpoint
+            BEFORE UPDATE OF next_start_pos ON archive_state
+            WHEN NEW.next_start_pos > OLD.next_start_pos
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated interruption before checkpoint');
+            END;
+            """
+        )
+
+    try:
+        archive.download(
+            FakeAdapter(mt5),
+            start_raw_epoch=300,
+            batch_size=2,
+            overlap=0,
+        )
+    except sqlite3.IntegrityError as exc:
+        assert "simulated interruption" in str(exc)
+    else:
+        raise AssertionError("simulated database interruption did not occur")
+
+    with archive._connect_db() as db:
+        saved_count = db.execute(
+            "SELECT COUNT(*) FROM raw_candles"
+        ).fetchone()[0]
+        state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        db.execute("DROP TRIGGER fail_archive_checkpoint")
+
+    assert saved_count == 0
+    assert state == (1, 0)
+
+    # Retry the same batch: it must be written once and completed normally.
+    resumed_mt5 = FakeMT5([[rate(300), rate(400)]])
+    result = archive.download(
+        FakeAdapter(resumed_mt5),
+        start_raw_epoch=300,
+        batch_size=2,
+        overlap=0,
+    )
+
+    with archive._connect_db() as db:
+        final_count = db.execute(
+            "SELECT COUNT(*) FROM raw_candles"
+        ).fetchone()[0]
+        final_state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert result["completed"] is True
+    assert result["inserted"] == 2
+    assert final_count == 2
+    assert final_state == (3, 1)
+    assert integrity == "ok"
+    assert resumed_mt5.calls == [("GOLD", 5, 1, 2)]
+
 def test_empty_mt5_history_response_leaves_archive_incomplete(tmp_path):
     mt5 = FakeMT5([[]])
     archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
