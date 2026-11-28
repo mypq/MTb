@@ -1,0 +1,123 @@
+from threading import RLock
+from types import SimpleNamespace
+
+from backend.mt5.history_archive import RawHistoryArchive
+
+
+def rate(timestamp):
+    return {
+        "time": timestamp,
+        "open": 2000.0,
+        "high": 2005.0,
+        "low": 1995.0,
+        "close": 2002.0,
+        "tick_volume": 100,
+        "spread": 20,
+        "real_volume": 0,
+    }
+
+
+class FakeMT5:
+    TIMEFRAME_M5 = 5
+
+    def __init__(self, batches):
+        self.batches = iter(batches)
+        self.calls = []
+
+    def account_info(self):
+        return SimpleNamespace(login=123456, server="Test-Broker")
+
+    def terminal_info(self):
+        return SimpleNamespace(build=6316)
+
+    def copy_rates_from_pos(self, symbol, timeframe, start_pos, count):
+        self.calls.append((symbol, timeframe, start_pos, count))
+        return next(self.batches)
+
+    def last_error(self):
+        return (1, "Success")
+
+
+class FakeAdapter:
+    def __init__(self, mt5):
+        self._lock = RLock()
+        self.mt5 = mt5
+
+    def _require_connection(self):
+        return self.mt5
+
+
+def test_archive_keeps_raw_epoch_and_stops_at_requested_boundary(tmp_path):
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    result = archive.download(
+        FakeAdapter(mt5),
+        symbol="GOLD",
+        timeframe="M5",
+        start_raw_epoch=150,
+        batch_size=2,
+        overlap=0,
+    )
+
+    assert result["completed"] is True
+    assert result["total"] == 1
+    assert result["oldest_raw_epoch"] == 200
+    assert mt5.calls == [("GOLD", 5, 1, 2)]
+
+
+def test_archive_resume_uses_saved_position_and_deduplicates_overlap(tmp_path):
+    mt5 = FakeMT5([
+        [rate(300), rate(400)],
+        [rate(100), rate(300)],
+    ])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+    adapter = FakeAdapter(mt5)
+
+    first = archive.download(
+        adapter, start_raw_epoch=50, batch_size=2, overlap=1, max_batches=1
+    )
+    assert first["completed"] is False
+    assert first["total"] == 2
+
+    second = archive.download(
+        adapter, start_raw_epoch=50, batch_size=2, overlap=1, max_batches=1
+    )
+    assert second["total"] == 3
+    assert mt5.calls == [
+        ("GOLD", 5, 1, 2),
+        ("GOLD", 5, 2, 2),
+    ]
+
+
+def test_completed_archive_is_idempotent(tmp_path):
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+    adapter = FakeAdapter(mt5)
+
+    archive.download(adapter, start_raw_epoch=150, batch_size=2, overlap=0)
+    result = archive.download(
+        adapter, start_raw_epoch=150, batch_size=2, overlap=0
+    )
+
+    assert result["inserted"] == 0
+    assert result["total"] == 1
+    assert len(mt5.calls) == 1
+
+
+
+def test_archive_fails_clearly_if_mt5_history_ends_before_boundary(tmp_path):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    mt5 = FakeMT5([[rate(300)]])
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    with pytest.raises(RawHistoryArchiveError, match="history ended before"):
+        archive.download(
+            FakeAdapter(mt5),
+            start_raw_epoch=50,
+            batch_size=2,
+            overlap=0,
+        )
