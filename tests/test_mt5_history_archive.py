@@ -305,3 +305,129 @@ def test_changed_mt5_identity_starts_isolated_archive_instead_of_resuming(tmp_pa
         (654321, "Test-Broker", "GOLD", "M5", 3, 1),
     ]
     assert counts == [(123456, 2), (654321, 2)]
+
+
+
+def test_process_crash_during_batch_transaction_recovers_and_resumes(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    database_path = tmp_path / "crash-recovery.sqlite3"
+    child_script = r"""
+import os
+import sys
+from threading import RLock
+from types import SimpleNamespace
+
+from backend.mt5.history_archive import RawHistoryArchive
+
+
+class CrashArchive(RawHistoryArchive):
+    def _connect_db(self):
+        connection = super()._connect_db()
+        connection.create_function("crash_now", 0, lambda: os._exit(73))
+        return connection
+
+
+class Adapter:
+    def __init__(self):
+        self._lock = RLock()
+
+    def _require_connection(self):
+        return self
+
+
+class MT5:
+    TIMEFRAME_M5 = 5
+
+    def account_info(self):
+        return SimpleNamespace(login=123456, server="Test-Broker")
+
+    def terminal_info(self):
+        return SimpleNamespace(build=6316)
+
+    def copy_rates_from_pos(self, symbol, timeframe, start_pos, count):
+        return [
+            {"time": 300, "open": 2000.0, "high": 2005.0,
+             "low": 1995.0, "close": 2002.0, "tick_volume": 100,
+             "spread": 20, "real_volume": 0},
+            {"time": 400, "open": 2000.0, "high": 2005.0,
+             "low": 1995.0, "close": 2002.0, "tick_volume": 100,
+             "spread": 20, "real_volume": 0},
+        ]
+
+    def last_error(self):
+        return (1, "Success")
+
+
+archive = CrashArchive(sys.argv[1])
+with archive._connect_db() as db:
+    db.execute("""
+        CREATE TRIGGER crash_before_checkpoint
+        BEFORE UPDATE OF next_start_pos ON archive_state
+        WHEN NEW.next_start_pos > OLD.next_start_pos
+        BEGIN
+            SELECT crash_now();
+        END;
+    """)
+
+adapter = Adapter()
+adapter._require_connection = lambda: MT5()
+archive.download(
+    adapter, start_raw_epoch=300, batch_size=2, overlap=0
+)
+raise SystemExit("The simulated process crash did not occur.")
+"""
+
+    completed_child = subprocess.run(
+        [sys.executable, "-c", child_script, str(database_path)],
+        cwd=Path.cwd(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed_child.returncode == 73, (
+        completed_child.stdout + completed_child.stderr
+    )
+
+    # Reopening the database after an abrupt process exit must recover the
+    # uncommitted batch and leave the previously committed initial checkpoint.
+    archive = RawHistoryArchive(database_path)
+    with archive._connect_db() as db:
+        saved_count = db.execute(
+            "SELECT COUNT(*) FROM raw_candles"
+        ).fetchone()[0]
+        state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+        db.execute("DROP TRIGGER crash_before_checkpoint")
+
+    assert saved_count == 0
+    assert state == (1, 0)
+    assert integrity == "ok"
+
+    resumed_mt5 = FakeMT5([[rate(300), rate(400)]])
+    result = archive.download(
+        FakeAdapter(resumed_mt5),
+        start_raw_epoch=300,
+        batch_size=2,
+        overlap=0,
+    )
+
+    with archive._connect_db() as db:
+        final_rows = db.execute(
+            "SELECT raw_time_epoch FROM raw_candles ORDER BY raw_time_epoch"
+        ).fetchall()
+        final_state = db.execute(
+            "SELECT next_start_pos, completed FROM archive_state"
+        ).fetchone()
+        final_integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert result["completed"] is True
+    assert result["inserted"] == 2
+    assert final_rows == [(300,), (400,)]
+    assert final_state == (3, 1)
+    assert final_integrity == "ok"
+    assert resumed_mt5.calls == [("GOLD", 5, 1, 2)]
