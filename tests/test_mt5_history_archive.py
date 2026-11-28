@@ -796,3 +796,50 @@ def test_archive_stops_if_broker_server_or_terminal_build_changes_between_batche
         "build", "Test-Broker", 7000,
         tmp_path / "build-change.sqlite3",
     )
+
+
+
+def test_invalid_archive_arguments_are_rejected_before_mt5_or_database_writes(
+    tmp_path,
+):
+    import pytest
+
+    invalid_cases = [
+        ({"start_raw_epoch": 0}, "start_raw_epoch"),
+        ({"start_raw_epoch": True}, "start_raw_epoch"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": 50_001}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
+        ({"batch_size": 2, "overlap": -1}, "overlap"),
+        ({"batch_size": 2, "overlap": 2}, "overlap"),
+        ({"batch_size": 2, "overlap": True}, "overlap"),
+        ({"max_batches": 0}, "max_batches"),
+        ({"max_batches": True}, "max_batches"),
+    ]
+
+    for index, (arguments, message) in enumerate(invalid_cases):
+        mt5 = FakeMT5([])
+        archive = RawHistoryArchive(tmp_path / f"invalid-args-{index}.sqlite3")
+
+        with pytest.raises(ValueError, match=message):
+            archive.download(
+                FakeAdapter(mt5),
+                start_raw_epoch=50,
+                batch_size=2,
+                overlap=0,
+                **arguments,
+            )
+
+        with archive._connect_db() as db:
+            state_count = db.execute(
+                "SELECT COUNT(*) FROM archive_state"
+            ).fetchone()[0]
+            candle_count = db.execute(
+                "SELECT COUNT(*) FROM raw_candles"
+            ).fetchone()[0]
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+        assert mt5.calls == []
+        assert state_count == 0
+        assert candle_count == 0
+        assert integrity == "ok"
