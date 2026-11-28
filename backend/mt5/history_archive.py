@@ -55,8 +55,8 @@ class RawHistoryArchive:
                     real_volume INTEGER NOT NULL,
                     fetched_at_utc TEXT NOT NULL,
                     PRIMARY KEY (
-                        account_login, broker_server, symbol,
-                        timeframe, raw_time_epoch
+                        account_login, broker_server, terminal_build,
+                        symbol, timeframe, raw_time_epoch
                     )
                 );
                 CREATE INDEX IF NOT EXISTS ix_raw_candles_time
