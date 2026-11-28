@@ -478,3 +478,53 @@ def test_archive_resumes_after_temporary_empty_response_between_batches(tmp_path
     assert state == (3, 1)
     assert integrity == "ok"
     assert resumed_mt5.calls == [("GOLD", 5, 2, 2)]
+
+
+def test_archive_stops_if_mt5_identity_changes_between_batches(tmp_path):
+    import pytest
+
+    from backend.mt5.history_archive import RawHistoryArchiveError
+
+    class IdentityChangingMT5(FakeMT5):
+        def __init__(self):
+            super().__init__([[rate(300), rate(400)]])
+            self.login = 123456
+
+        def account_info(self):
+            return SimpleNamespace(login=self.login, server="Test-Broker")
+
+        def copy_rates_from_pos(self, symbol, timeframe, start_pos, count):
+            result = super().copy_rates_from_pos(
+                symbol, timeframe, start_pos, count
+            )
+            self.login = 654321
+            return result
+
+    mt5 = IdentityChangingMT5()
+    archive = RawHistoryArchive(tmp_path / "raw.sqlite3")
+
+    with pytest.raises(
+        RawHistoryArchiveError, match="broker identity changed"
+    ):
+        archive.download(
+            FakeAdapter(mt5),
+            start_raw_epoch=50,
+            batch_size=2,
+            overlap=1,
+        )
+
+    with archive._connect_db() as db:
+        saved = db.execute(
+            "SELECT account_login, raw_time_epoch FROM raw_candles "
+            "ORDER BY raw_time_epoch"
+        ).fetchall()
+        state = db.execute(
+            "SELECT account_login, next_start_pos, completed "
+            "FROM archive_state"
+        ).fetchall()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert saved == [(123456, 300), (123456, 400)]
+    assert state == [(123456, 2, 0)]
+    assert integrity == "ok"
+    assert mt5.calls == [("GOLD", 5, 1, 2)]
