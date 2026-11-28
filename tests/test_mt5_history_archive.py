@@ -363,14 +363,14 @@ class MT5:
 
 archive = CrashArchive(sys.argv[1])
 with archive._connect_db() as db:
-    db.execute("""
+    db.execute('''
         CREATE TRIGGER crash_before_checkpoint
         BEFORE UPDATE OF next_start_pos ON archive_state
         WHEN NEW.next_start_pos > OLD.next_start_pos
         BEGIN
             SELECT crash_now();
         END;
-    """)
+    ''')
 
 adapter = Adapter()
 adapter._require_connection = lambda: MT5()
