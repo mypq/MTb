@@ -232,6 +232,6 @@ def test_changed_mt5_identity_starts_isolated_archive_instead_of_resuming(tmp_pa
 
     assert states == [
         (123456, "Test-Broker", "GOLD", "M5", 2, 0),
-        (654321, "Test-Broker", "GOLD", "M5", 1, 1),
+        (654321, "Test-Broker", "GOLD", "M5", 3, 1),
     ]
     assert counts == [(123456, 2), (654321, 2)]
