@@ -88,6 +88,29 @@ class RawHistoryArchive:
                         symbol, timeframe
                     )
                 );
+                CREATE TABLE IF NOT EXISTS archive_existing_batch_offset_audit (
+                    audit_run_id TEXT NOT NULL,
+                    account_login INTEGER NOT NULL,
+                    broker_server TEXT NOT NULL,
+                    terminal_build INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    batch_index INTEGER NOT NULL,
+                    raw_min_epoch INTEGER NOT NULL,
+                    raw_max_epoch INTEGER NOT NULL,
+                    candle_count INTEGER NOT NULL,
+                    covered_count INTEGER NOT NULL,
+                    unresolved_count INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    offset_seconds_json TEXT NOT NULL,
+                    registry_sequences_json TEXT NOT NULL,
+                    registry_error TEXT,
+                    checked_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (
+                        audit_run_id, account_login, broker_server,
+                        terminal_build, symbol, timeframe, batch_index
+                    )
+                );
                 CREATE TABLE IF NOT EXISTS archive_batch_offset_audit (
                     account_login INTEGER NOT NULL,
                     broker_server TEXT NOT NULL,
@@ -112,6 +135,146 @@ class RawHistoryArchive:
                 );
                 """
             )
+
+
+    def audit_existing_batches(
+        self,
+        *,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        identity: tuple[int, str, str, int] | None = None,
+    ) -> dict[str, int | str]:
+        """Audit existing raw candles against registry evidence without changing candles."""
+        if self.offset_registry is None:
+            raise ValueError("An offset_registry is required for existing-archive audit.")
+        if isinstance(batch_size, bool) or not 1 <= batch_size <= 50_000:
+            raise ValueError("batch_size must be between 1 and 50000.")
+
+        with self._connect_db() as db:
+            identities = db.execute(
+                """
+                SELECT DISTINCT account_login, broker_server, symbol, terminal_build
+                FROM raw_candles
+                ORDER BY account_login, broker_server, symbol, terminal_build
+                """
+            ).fetchall()
+        if identity is None:
+            if len(identities) != 1:
+                raise RawHistoryArchiveError(
+                    "Existing-archive audit requires exactly one archive identity; "
+                    "supply identity when the database contains zero or multiple identities."
+                )
+            login, server, symbol, build = identities[0]
+            identity = (login, server, symbol, build)
+        login, server, symbol, build = identity
+        if (login, server, symbol, build) not in identities:
+            raise RawHistoryArchiveError(
+                "Requested identity does not exist in the raw archive."
+            )
+
+        from uuid import uuid4
+        audit_run_id = uuid4().hex
+        batch_index = 0
+        total_candles = 0
+        total_covered = 0
+        total_unresolved = 0
+
+        while True:
+            with self._connect_db() as db:
+                rows = db.execute(
+                    """
+                    SELECT raw_time_epoch FROM raw_candles
+                    WHERE account_login=? AND broker_server=?
+                      AND symbol=? AND terminal_build=? AND timeframe=?
+                    ORDER BY raw_time_epoch
+                    LIMIT ?
+                    OFFSET ?
+                    """,
+                    (login, server, symbol, build, "M5", batch_size,
+                     batch_index * batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            raw_times = tuple(row[0] for row in rows)
+            covered_count = 0
+            offset_counts: dict[int, int] = {}
+            registry_sequences: set[int] = set()
+            registry_error = None
+            try:
+                records = self.offset_registry.for_broker_times(
+                    (login, server, symbol, build), raw_times
+                )
+                if len(records) != len(raw_times):
+                    raise BrokerOffsetRegistryError(
+                        "Historical offset lookup returned an incomplete result."
+                    )
+                for record in records:
+                    if record is None:
+                        continue
+                    ntp_evidence = record.ntp_evidence
+                    if (
+                        record.event_type not in {"BASELINE", "CONFIRMATION", "OFFSET_CHANGE"}
+                        or record.evidence_sample_count != 3
+                        or len(record.evidence_samples) != 3
+                        or not isinstance(ntp_evidence, dict)
+                        or ntp_evidence.get("verified") is not True
+                        or ntp_evidence.get("sample_count", 0) < 3
+                    ):
+                        continue
+                    covered_count += 1
+                    offset_counts[record.offset_seconds] = (
+                        offset_counts.get(record.offset_seconds, 0) + 1
+                    )
+                    registry_sequences.add(record.record_sequence)
+                status = (
+                    "COVERED" if covered_count == len(raw_times)
+                    else "UNRESOLVED" if covered_count == 0
+                    else "PARTIAL"
+                )
+            except BrokerOffsetRegistryError as exc:
+                registry_error = str(exc)
+                status = (
+                    "CONFLICT" if "conflict" in registry_error.lower()
+                    else "REGISTRY_ERROR"
+                )
+                covered_count = 0
+
+            checked_at = datetime.now(timezone.utc).isoformat()
+            with self._connect_db() as db:
+                db.execute(
+                    """
+                    INSERT INTO archive_existing_batch_offset_audit (
+                        audit_run_id, account_login, broker_server,
+                        terminal_build, symbol, timeframe, batch_index,
+                        raw_min_epoch, raw_max_epoch, candle_count,
+                        covered_count, unresolved_count, status,
+                        offset_seconds_json, registry_sequences_json,
+                        registry_error, checked_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit_run_id, login, server, build, symbol, "M5",
+                        batch_index, raw_times[0], raw_times[-1], len(raw_times),
+                        covered_count, len(raw_times) - covered_count, status,
+                        json.dumps(
+                            {str(k): offset_counts[k] for k in sorted(offset_counts)},
+                            sort_keys=True, separators=(",", ":"),
+                        ),
+                        json.dumps(sorted(registry_sequences), separators=(",", ":")),
+                        registry_error, checked_at,
+                    ),
+                )
+            total_candles += len(raw_times)
+            total_covered += covered_count
+            total_unresolved += len(raw_times) - covered_count
+            batch_index += 1
+
+        return {
+            "audit_run_id": audit_run_id,
+            "batches": batch_index,
+            "candles": total_candles,
+            "covered": total_covered,
+            "unresolved": total_unresolved,
+        }
 
     def download(
         self,
