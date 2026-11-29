@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from math import isfinite
@@ -9,6 +10,9 @@ from operator import index
 from pathlib import Path
 from typing import Any
 
+from backend.market_data.broker_offset_registry import (
+    BrokerOffsetRegistryError,
+)
 from backend.mt5.timeframes import normalize_timeframe, resolve_mt5_timeframe
 
 
@@ -24,8 +28,14 @@ class RawHistoryArchiveError(RuntimeError):
 class RawHistoryArchive:
     """Persist original MT5 candle epochs without consulting the UTC registry."""
 
-    def __init__(self, database_path: str | Path) -> None:
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        offset_registry: Any | None = None,
+    ) -> None:
         self.database_path = Path(database_path)
+        self.offset_registry = offset_registry
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -76,6 +86,28 @@ class RawHistoryArchive:
                     PRIMARY KEY (
                         account_login, broker_server, terminal_build,
                         symbol, timeframe
+                    )
+                );
+                CREATE TABLE IF NOT EXISTS archive_batch_offset_audit (
+                    account_login INTEGER NOT NULL,
+                    broker_server TEXT NOT NULL,
+                    terminal_build INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    batch_start_pos INTEGER NOT NULL,
+                    raw_min_epoch INTEGER NOT NULL,
+                    raw_max_epoch INTEGER NOT NULL,
+                    candle_count INTEGER NOT NULL,
+                    covered_count INTEGER NOT NULL,
+                    unresolved_count INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    offset_seconds_json TEXT NOT NULL,
+                    registry_sequences_json TEXT NOT NULL,
+                    registry_error TEXT,
+                    checked_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (
+                        account_login, broker_server, terminal_build,
+                        symbol, timeframe, batch_start_pos
                     )
                 );
                 """
@@ -263,6 +295,61 @@ class RawHistoryArchive:
 
             oldest = raw_times[0]
             newest = raw_times[-1]
+
+            covered_count = 0
+            unresolved_count = len(raw_times)
+            offset_counts: dict[int, int] = {}
+            registry_sequences: set[int] = set()
+            registry_error: str | None = None
+            if self.offset_registry is None:
+                audit_status = "NOT_CHECKED"
+            else:
+                try:
+                    identity = (login, server, normalized_symbol, build)
+                    historical_records = self.offset_registry.for_broker_times(
+                        identity,
+                        tuple(raw_times),
+                    )
+                    if len(historical_records) != len(raw_times):
+                        raise BrokerOffsetRegistryError(
+                            "Historical offset lookup returned an incomplete result."
+                        )
+                    for record in historical_records:
+                        if record is None:
+                            continue
+                        covered_count += 1
+                        offset_counts[record.offset_seconds] = (
+                            offset_counts.get(record.offset_seconds, 0) + 1
+                        )
+                        registry_sequences.add(record.record_sequence)
+                    unresolved_count = len(raw_times) - covered_count
+                    if covered_count == len(raw_times):
+                        audit_status = "COVERED"
+                    elif covered_count == 0:
+                        audit_status = "UNRESOLVED"
+                    else:
+                        audit_status = "PARTIAL"
+                except BrokerOffsetRegistryError as exc:
+                    registry_error = str(exc)
+                    audit_status = (
+                        "CONFLICT"
+                        if "conflict" in registry_error.lower()
+                        else "REGISTRY_ERROR"
+                    )
+                    covered_count = 0
+                    unresolved_count = len(raw_times)
+
+            checked_at = datetime.now(timezone.utc).isoformat()
+            offset_json = json.dumps(
+                {str(key): offset_counts[key] for key in sorted(offset_counts)},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            sequences_json = json.dumps(
+                sorted(registry_sequences),
+                separators=(",", ":"),
+            )
+
             with self._connect_db() as db:
                 before = db.total_changes
                 db.executemany(
@@ -277,6 +364,25 @@ class RawHistoryArchive:
                     rows,
                 )
                 inserted_total += db.total_changes - before
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO archive_batch_offset_audit (
+                        account_login, broker_server, terminal_build,
+                        symbol, timeframe, batch_start_pos, raw_min_epoch,
+                        raw_max_epoch, candle_count, covered_count,
+                        unresolved_count, status, offset_seconds_json,
+                        registry_sequences_json, registry_error,
+                        checked_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        login, server, build, normalized_symbol,
+                        normalized_timeframe, next_start_pos, oldest, newest,
+                        len(raw_times), covered_count, unresolved_count,
+                        audit_status, offset_json, sequences_json,
+                        registry_error, checked_at,
+                    ),
+                )
                 batches += 1
                 reached_start = oldest <= start_raw_epoch
                 next_pos = (
