@@ -7,13 +7,10 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from statistics import median
 
-from backend.market_data.historical_archive import (
-    HistoricalArchiveCandle,
-    HistoricalArchiveRepository,
-)
+from backend.market_data.historical_archive import HistoricalArchiveRepository
 from backend.mt5.timeframes import timeframe_seconds
 
 
@@ -68,8 +65,21 @@ class HistoricalArchiveDepthAuditor:
         identity = self._repository.identity
         start = datetime(1970, 1, 1, tzinfo=timezone.utc)
         end = datetime(2100, 1, 1, tzinfo=timezone.utc)
-        candles: list[HistoricalArchiveCandle] = []
         offset = 0
+        candle_count = 0
+        first = last = None
+        previous_epoch = None
+        offsets: Counter[int] = Counter()
+        rules: Counter[str] = Counter()
+        spreads: list[int] = []
+        volumes: list[int] = []
+        real_volume_count = 0
+        duplicate_count = 0
+        invalid_ohlc_count = 0
+        longer_interval_count = 0
+        maximum_interval = None
+        nominal_seconds = timeframe_seconds(identity.timeframe)
+
         while True:
             page = self._repository.get_candles(
                 start_at=start,
@@ -79,26 +89,35 @@ class HistoricalArchiveDepthAuditor:
             )
             if not page:
                 break
-            candles.extend(page)
+            for candle in page:
+                candle_count += 1
+                if first is None:
+                    first = candle.event_time
+                last = candle.event_time
+                offsets[candle.broker_utc_offset_seconds] += 1
+                rules[candle.conversion_rule_version] += 1
+                spreads.append(candle.spread)
+                volumes.append(candle.tick_volume)
+                real_volume_count += candle.real_volume != 0
+                invalid_ohlc_count += (
+                    candle.high < max(candle.open, candle.close, candle.low)
+                    or candle.low > min(candle.open, candle.close, candle.high)
+                )
+                current_epoch = candle.utc_time_epoch
+                if previous_epoch is not None:
+                    interval = current_epoch - previous_epoch
+                    if interval == 0:
+                        duplicate_count += 1
+                    if interval > nominal_seconds:
+                        longer_interval_count += 1
+                    maximum_interval = (
+                        interval if maximum_interval is None
+                        else max(maximum_interval, interval)
+                    )
+                previous_epoch = current_epoch
+            offset += len(page)
             if len(page) < self.PAGE_SIZE:
                 break
-            offset += len(page)
-
-        offsets = Counter(item.broker_utc_offset_seconds for item in candles)
-        rules = Counter(item.conversion_rule_version for item in candles)
-        spreads = [item.spread for item in candles]
-        volumes = [item.tick_volume for item in candles]
-        intervals = [
-            (candles[index].utc_time_epoch - candles[index - 1].utc_time_epoch)
-            for index in range(1, len(candles))
-        ]
-        nominal_seconds = timeframe_seconds(identity.timeframe)
-        unique_timestamps = len({item.utc_time_epoch for item in candles})
-        invalid_ohlc = sum(
-            item.high < max(item.open, item.close, item.low)
-            or item.low > min(item.open, item.close, item.high)
-            for item in candles
-        )
 
         def distribution(values: list[int]) -> NumericDistribution | None:
             if not values:
@@ -109,8 +128,6 @@ class HistoricalArchiveDepthAuditor:
                 maximum=max(values),
             )
 
-        first = candles[0].event_time if candles else None
-        last = candles[-1].event_time if candles else None
         return HistoricalArchiveDepthReport(
             account_login=identity.account_login,
             broker_server=identity.broker_server,
@@ -118,7 +135,7 @@ class HistoricalArchiveDepthAuditor:
             symbol=identity.symbol,
             timeframe=identity.timeframe,
             generated_at=datetime.now(timezone.utc),
-            candle_count=len(candles),
+            candle_count=candle_count,
             first_candle_at=first,
             last_candle_at=last,
             observed_span_seconds=(
@@ -129,14 +146,10 @@ class HistoricalArchiveDepthAuditor:
             conversion_rule_counts=tuple(sorted(rules.items())),
             spread=distribution(spreads),
             tick_volume=distribution(volumes),
-            real_volume_nonzero_candle_count=sum(
-                item.real_volume != 0 for item in candles
-            ),
-            duplicate_timestamp_row_count=len(candles) - unique_timestamps,
-            invalid_ohlc_candle_count=invalid_ohlc,
-            longer_observed_interval_count=sum(
-                interval > nominal_seconds for interval in intervals
-            ),
-            maximum_observed_interval_seconds=max(intervals) if intervals else None,
+            real_volume_nonzero_candle_count=real_volume_count,
+            duplicate_timestamp_row_count=duplicate_count,
+            invalid_ohlc_candle_count=invalid_ohlc_count,
+            longer_observed_interval_count=longer_interval_count,
+            maximum_observed_interval_seconds=maximum_interval,
             limitations=self.LIMITATIONS,
         )
