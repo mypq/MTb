@@ -1279,7 +1279,7 @@ def test_existing_archive_audit_is_read_only_and_preserves_each_run(tmp_path):
     archive = RawHistoryArchive(database)
     downloaded = archive.download(
         FakeAdapter(mt5),
-        start_raw_epoch=1,
+        start_raw_epoch=100,
         batch_size=3,
         overlap=0,
     )
