@@ -21,18 +21,34 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=50_000)
     parser.add_argument("--overlap", type=int, default=500)
     parser.add_argument("--max-batches", type=int)
+    parser.add_argument(
+        "--audit-existing",
+        action="store_true",
+        help="Read-only audit of already archived candles against BrokerOffsetRegistry.",
+    )
+    parser.add_argument("--audit-batch-size", type=int, default=50_000)
     args = parser.parse_args()
+
+    registry = BrokerOffsetRegistry(Path(args.offset_registry))
+    archive = RawHistoryArchive(
+        Path(args.database),
+        offset_registry=registry,
+    )
+    if args.audit_existing:
+        result = archive.audit_existing_batches(
+            batch_size=args.audit_batch_size,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+        )
+        for key, value in result.items():
+            print(f"{key}: {value}")
+        return 0
 
     adapter = MT5Adapter(settings=get_settings())
     try:
         status = adapter.connect()
         if status.state != MT5ConnectionState.CONNECTED:
             raise RuntimeError(f"MT5 connection failed: {status.message}")
-        registry = BrokerOffsetRegistry(Path(args.offset_registry))
-        archive = RawHistoryArchive(
-            Path(args.database),
-            offset_registry=registry,
-        )
         result = archive.download(
             adapter,
             symbol=args.symbol,
