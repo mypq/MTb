@@ -141,6 +141,8 @@ class RawHistoryArchive:
         self,
         *,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        symbol: str = "GOLD",
+        timeframe: str = "M5",
         identity: tuple[int, str, str, int] | None = None,
     ) -> dict[str, int | str]:
         """Audit existing raw candles against registry evidence without changing candles."""
@@ -149,13 +151,19 @@ class RawHistoryArchive:
         if isinstance(batch_size, bool) or not 1 <= batch_size <= 50_000:
             raise ValueError("batch_size must be between 1 and 50000.")
 
+        normalized_symbol = symbol.strip()
+        normalized_timeframe = normalize_timeframe(timeframe)
+        if not normalized_symbol:
+            raise ValueError("Symbol name cannot be empty.")
         with self._connect_db() as db:
             identities = db.execute(
                 """
                 SELECT DISTINCT account_login, broker_server, symbol, terminal_build
                 FROM raw_candles
+                WHERE symbol=? AND timeframe=?
                 ORDER BY account_login, broker_server, symbol, terminal_build
-                """
+                """,
+                (normalized_symbol, normalized_timeframe),
             ).fetchall()
         if identity is None:
             if len(identities) != 1:
@@ -189,7 +197,7 @@ class RawHistoryArchive:
                     LIMIT ?
                     OFFSET ?
                     """,
-                    (login, server, symbol, build, "M5", batch_size,
+                    (login, server, symbol, build, normalized_timeframe, batch_size,
                      batch_index * batch_size),
                 ).fetchall()
             if not rows:
@@ -252,7 +260,7 @@ class RawHistoryArchive:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        audit_run_id, login, server, build, symbol, "M5",
+                        audit_run_id, login, server, build, symbol, normalized_timeframe,
                         batch_index, raw_times[0], raw_times[-1], len(raw_times),
                         covered_count, len(raw_times) - covered_count, status,
                         json.dumps(
