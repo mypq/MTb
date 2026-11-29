@@ -1112,3 +1112,158 @@ def test_two_account_identities_keep_same_timestamp_candles_separate(tmp_path):
     ]
     assert states == [(111111, 1), (222222, 1)]
     assert integrity == "ok"
+
+class FakeOffsetRegistry:
+    def __init__(self, records=None, error=None):
+        self.records = records
+        self.error = error
+        self.calls = []
+
+    def for_broker_times(self, identity, raw_timestamps):
+        self.calls.append((identity, tuple(raw_timestamps)))
+        if self.error is not None:
+            raise self.error
+        return tuple(
+            self.records.get(timestamp)
+            for timestamp in raw_timestamps
+        )
+
+
+def offset_record(sequence, offset):
+    return SimpleNamespace(
+        record_sequence=sequence,
+        offset_seconds=offset,
+        event_type="CONFIRMATION",
+    )
+
+
+def read_batch_audit(database_path):
+    import sqlite3
+
+    with sqlite3.connect(database_path) as db:
+        return db.execute(
+            """
+            SELECT batch_start_pos, candle_count, covered_count,
+                   unresolved_count, status, offset_seconds_json,
+                   registry_sequences_json
+            FROM archive_batch_offset_audit
+            ORDER BY batch_start_pos
+            """
+        ).fetchall()
+
+
+def test_archive_audits_batch_with_complete_registry_coverage(tmp_path):
+    database = tmp_path / "raw.sqlite3"
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    registry = FakeOffsetRegistry({
+        100: offset_record(7, 7200),
+        200: offset_record(7, 7200),
+    })
+    archive = RawHistoryArchive(database, offset_registry=registry)
+
+    result = archive.download(
+        FakeAdapter(mt5), start_raw_epoch=150, batch_size=2, overlap=0
+    )
+
+    assert result["completed"] is True
+    assert registry.calls == [
+        ((123456, "Test-Broker", "GOLD", 6316), (100, 200))
+    ]
+    assert read_batch_audit(database) == [
+        (1, 2, 2, 0, "COVERED", '{"7200": 2}', '[7]')
+    ]
+
+
+def test_archive_keeps_raw_batch_and_audits_partial_registry_coverage(tmp_path):
+    database = tmp_path / "raw.sqlite3"
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    registry = FakeOffsetRegistry({
+        100: offset_record(8, 7200),
+    })
+    archive = RawHistoryArchive(database, offset_registry=registry)
+
+    result = archive.download(
+        FakeAdapter(mt5), start_raw_epoch=150, batch_size=2, overlap=0
+    )
+
+    assert result["total"] == 1
+    assert read_batch_audit(database) == [
+        (1, 2, 1, 1, "PARTIAL", '{"7200": 1}', '[8]')
+    ]
+
+
+def test_archive_keeps_raw_batch_and_audits_uncovered_registry_window(tmp_path):
+    database = tmp_path / "raw.sqlite3"
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    registry = FakeOffsetRegistry({})
+    archive = RawHistoryArchive(database, offset_registry=registry)
+
+    archive.download(
+        FakeAdapter(mt5), start_raw_epoch=150, batch_size=2, overlap=0
+    )
+
+    assert read_batch_audit(database) == [
+        (1, 2, 0, 2, "UNRESOLVED", '{}', '[]')
+    ]
+
+
+def test_archive_keeps_raw_batch_and_audits_conflicting_registry_evidence(tmp_path):
+    from backend.market_data.broker_offset_registry import (
+        BrokerOffsetRegistryError,
+    )
+
+    database = tmp_path / "raw.sqlite3"
+    mt5 = FakeMT5([[rate(100), rate(200)]])
+    registry = FakeOffsetRegistry(
+        error=BrokerOffsetRegistryError("Conflicting historical offset evidence.")
+    )
+    archive = RawHistoryArchive(database, offset_registry=registry)
+
+    result = archive.download(
+        FakeAdapter(mt5), start_raw_epoch=150, batch_size=2, overlap=0
+    )
+
+    assert result["total"] == 1
+    assert read_batch_audit(database) == [
+        (1, 2, 0, 2, "CONFLICT", '{}', '[]')
+    ]
+
+
+def test_archive_audit_and_checkpoint_commit_atomically(tmp_path):
+    import sqlite3
+    import pytest
+
+    database = tmp_path / "raw.sqlite3"
+    mt5 = FakeMT5([[rate(300), rate(400)]])
+    registry = FakeOffsetRegistry({
+        300: offset_record(9, 7200),
+        400: offset_record(9, 7200),
+    })
+    archive = RawHistoryArchive(database, offset_registry=registry)
+
+    with archive._connect_db() as db:
+        db.execute(
+            """
+            CREATE TRIGGER fail_archive_checkpoint
+            BEFORE UPDATE OF next_start_pos ON archive_state
+            BEGIN
+                SELECT RAISE(ABORT, 'forced checkpoint failure');
+            END;
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="forced checkpoint failure"):
+        archive.download(
+            FakeAdapter(mt5), start_raw_epoch=50, batch_size=2,
+            overlap=1, max_batches=1,
+        )
+
+    with archive._connect_db() as db:
+        assert db.execute("SELECT COUNT(*) FROM raw_candles").fetchone()[0] == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM archive_batch_offset_audit"
+        ).fetchone()[0] == 0
+        assert db.execute(
+            "SELECT next_start_pos FROM archive_state"
+        ).fetchone()[0] == 1
+
