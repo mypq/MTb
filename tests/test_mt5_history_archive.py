@@ -1134,6 +1134,9 @@ def offset_record(sequence, offset):
         record_sequence=sequence,
         offset_seconds=offset,
         event_type="CONFIRMATION",
+        evidence_sample_count=3,
+        evidence_samples=(1, 2, 3),
+        ntp_evidence={"verified": True, "sample_count": 3},
     )
 
 
