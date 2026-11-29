@@ -366,7 +366,7 @@ class RawHistoryArchive:
                 inserted_total += db.total_changes - before
                 db.execute(
                     """
-                    INSERT OR REPLACE INTO archive_batch_offset_audit (
+                    INSERT INTO archive_batch_offset_audit (
                         account_login, broker_server, terminal_build,
                         symbol, timeframe, batch_start_pos, raw_min_epoch,
                         raw_max_epoch, candle_count, covered_count,
