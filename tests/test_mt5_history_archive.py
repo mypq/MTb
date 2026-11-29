@@ -1057,3 +1057,58 @@ def test_symbol_and_timeframe_are_normalized_before_mt5_request(tmp_path):
         ).fetchone()
 
     assert identity == ("GOLD", "M5")
+
+
+def test_two_account_identities_keep_same_timestamp_candles_separate(tmp_path):
+    class AccountMT5(FakeMT5):
+        def __init__(self, login):
+            super().__init__([[rate(100), rate(200)]])
+            self.login = login
+
+        def account_info(self):
+            return SimpleNamespace(login=self.login, server="XMGlobal-MT5 9")
+
+    archive = RawHistoryArchive(tmp_path / "shared-accounts.sqlite3")
+
+    demo = archive.download(
+        FakeAdapter(AccountMT5(111111)),
+        start_raw_epoch=150,
+        batch_size=2,
+        overlap=0,
+    )
+    live = archive.download(
+        FakeAdapter(AccountMT5(222222)),
+        start_raw_epoch=150,
+        batch_size=2,
+        overlap=0,
+    )
+
+    with archive._connect_db() as db:
+        candles = db.execute(
+            """
+            SELECT account_login, broker_server, terminal_build,
+                   symbol, timeframe, raw_time_epoch, COUNT(*)
+            FROM raw_candles
+            GROUP BY account_login, broker_server, terminal_build,
+                     symbol, timeframe, raw_time_epoch
+            ORDER BY account_login, raw_time_epoch
+            """
+        ).fetchall()
+        states = db.execute(
+            """
+            SELECT account_login, completed
+            FROM archive_state
+            ORDER BY account_login
+            """
+        ).fetchall()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert demo["completed"] is True
+    assert live["completed"] is True
+    assert demo["total"] == live["total"] == 1
+    assert candles == [
+        (111111, "XMGlobal-MT5 9", 6316, "GOLD", "M5", 200, 1),
+        (222222, "XMGlobal-MT5 9", 6316, "GOLD", "M5", 200, 1),
+    ]
+    assert states == [(111111, 1), (222222, 1)]
+    assert integrity == "ok"
