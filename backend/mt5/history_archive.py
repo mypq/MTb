@@ -317,6 +317,17 @@ class RawHistoryArchive:
                     for record in historical_records:
                         if record is None:
                             continue
+                        ntp_evidence = record.ntp_evidence
+                        if (
+                            record.event_type
+                            not in {"BASELINE", "CONFIRMATION", "OFFSET_CHANGE"}
+                            or record.evidence_sample_count != 3
+                            or len(record.evidence_samples) != 3
+                            or not isinstance(ntp_evidence, dict)
+                            or ntp_evidence.get("verified") is not True
+                            or ntp_evidence.get("sample_count", 0) < 3
+                        ):
+                            continue
                         covered_count += 1
                         offset_counts[record.offset_seconds] = (
                             offset_counts.get(record.offset_seconds, 0) + 1
