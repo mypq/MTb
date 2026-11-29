@@ -9,7 +9,6 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import median
-from typing import Iterable
 
 from backend.market_data.historical_archive import (
     HistoricalArchiveCandle,
@@ -70,22 +69,20 @@ class HistoricalArchiveDepthAuditor:
         start = datetime(1970, 1, 1, tzinfo=timezone.utc)
         end = datetime(2100, 1, 1, tzinfo=timezone.utc)
         candles: list[HistoricalArchiveCandle] = []
-        cursor = start
-        while cursor < end:
+        offset = 0
+        while True:
             page = self._repository.get_candles(
-                start_at=cursor,
+                start_at=start,
                 end_at=end,
                 limit=self.PAGE_SIZE,
+                offset=offset,
             )
             if not page:
                 break
             candles.extend(page)
             if len(page) < self.PAGE_SIZE:
                 break
-            next_cursor = page[-1].event_time + timedelta(seconds=1)
-            if next_cursor <= cursor:
-                raise RuntimeError("Historical archive pagination did not advance.")
-            cursor = next_cursor
+            offset += len(page)
 
         offsets = Counter(item.broker_utc_offset_seconds for item in candles)
         rules = Counter(item.conversion_rule_version for item in candles)
