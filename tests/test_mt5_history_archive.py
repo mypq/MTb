@@ -1173,7 +1173,7 @@ def test_archive_audits_batch_with_complete_registry_coverage(tmp_path):
         ((123456, "Test-Broker", "GOLD", 6316), (100, 200))
     ]
     assert read_batch_audit(database) == [
-        (1, 2, 2, 0, "COVERED", '{"7200": 2}', '[7]')
+        (1, 2, 2, 0, "COVERED", '{"7200":2}', '[7]')
     ]
 
 
@@ -1191,7 +1191,7 @@ def test_archive_keeps_raw_batch_and_audits_partial_registry_coverage(tmp_path):
 
     assert result["total"] == 1
     assert read_batch_audit(database) == [
-        (1, 2, 1, 1, "PARTIAL", '{"7200": 1}', '[8]')
+        (1, 2, 1, 1, "PARTIAL", '{"7200":1}', '[8]')
     ]
 
 
