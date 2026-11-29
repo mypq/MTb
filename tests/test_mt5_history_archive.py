@@ -1270,3 +1270,67 @@ def test_archive_audit_and_checkpoint_commit_atomically(tmp_path):
             "SELECT next_start_pos FROM archive_state"
         ).fetchone()[0] == 1
 
+
+
+
+def test_existing_archive_audit_is_read_only_and_preserves_each_run(tmp_path):
+    database = tmp_path / "existing-raw.sqlite3"
+    mt5 = FakeMT5([[rate(100), rate(200), rate(300)]])
+    archive = RawHistoryArchive(database)
+    downloaded = archive.download(
+        FakeAdapter(mt5),
+        start_raw_epoch=1,
+        batch_size=3,
+        overlap=0,
+    )
+    assert downloaded["completed"] is True
+
+    with archive._connect_db() as db:
+        before = db.execute(
+            """
+            SELECT account_login, broker_server, terminal_build, symbol,
+                   timeframe, raw_time_epoch, open, high, low, close,
+                   tick_volume, spread, real_volume, fetched_at_utc
+            FROM raw_candles ORDER BY raw_time_epoch
+            """
+        ).fetchall()
+
+    registry = FakeOffsetRegistry({
+        100: offset_record(21, 7200),
+        200: offset_record(21, 7200),
+    })
+    archive.offset_registry = registry
+    first = archive.audit_existing_batches(batch_size=2)
+    second = archive.audit_existing_batches(batch_size=2)
+
+    with archive._connect_db() as db:
+        after = db.execute(
+            """
+            SELECT account_login, broker_server, terminal_build, symbol,
+                   timeframe, raw_time_epoch, open, high, low, close,
+                   tick_volume, spread, real_volume, fetched_at_utc
+            FROM raw_candles ORDER BY raw_time_epoch
+            """
+        ).fetchall()
+        audits = db.execute(
+            """
+            SELECT audit_run_id, batch_index, candle_count, covered_count,
+                   unresolved_count, status
+            FROM archive_existing_batch_offset_audit
+            ORDER BY audit_run_id, batch_index
+            """
+        ).fetchall()
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+
+    assert first["batches"] == 2
+    assert first["candles"] == 3
+    assert first["covered"] == 2
+    assert first["unresolved"] == 1
+    assert second["batches"] == 2
+    assert first["audit_run_id"] != second["audit_run_id"]
+    assert before == after
+    assert len(audits) == 4
+    assert {row[0] for row in audits} == {
+        first["audit_run_id"], second["audit_run_id"]
+    }
+    assert integrity == "ok"
