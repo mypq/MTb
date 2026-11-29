@@ -95,6 +95,7 @@ class HistoricalArchiveRepository:
         end_at: datetime,
         timeframe: str | None = None,
         limit: int | None = None,
+        offset: int = 0,
     ) -> tuple[HistoricalArchiveCandle, ...]:
         """Return UTC candles in [start_at, end_at), preserving archive fields."""
         self._require_utc(start_at, "start_at")
@@ -115,6 +116,8 @@ class HistoricalArchiveRepository:
             isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
         ):
             raise ValueError("limit must be a positive integer or None.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer.")
 
         query = """
             SELECT account_login, broker_server, terminal_build, symbol,
@@ -138,8 +141,11 @@ class HistoricalArchiveRepository:
             int(end_at.timestamp()),
         ]
         if limit is not None:
-            query += " LIMIT ?"
-            params.append(limit)
+            query += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        elif offset:
+            query += " LIMIT -1 OFFSET ?"
+            params.append(offset)
 
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
